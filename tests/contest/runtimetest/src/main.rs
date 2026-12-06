@@ -71,6 +71,7 @@ fn main() {
         "tmpfs" => tests::validate_tmpfs(&spec),
         "mount_label" => tests::validate_mount_label(&spec),
         "cgroup_mount_label" => tests::validate_cgroup_mount_label(&spec),
+        "idmap" => tests::validate_idmap(&spec),
         _ => eprintln!("error due to unexpected execute test name: {execute_test}"),
     }
 }

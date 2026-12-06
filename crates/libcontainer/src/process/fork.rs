@@ -55,6 +55,12 @@ pub fn container_clone(cb: CloneCb) -> Result<Pid, CloneError> {
     clone_internal(cb, 0, Some(SIGCHLD as u64))
 }
 
+// Clone a child process with extra clone flags (e.g. CLONE_NEWUSER) and
+// execute the callback.
+pub fn container_clone_with_flags(cb: CloneCb, flags: u64) -> Result<Pid, CloneError> {
+    clone_internal(cb, flags, Some(SIGCHLD as u64))
+}
+
 // An internal wrapper to manage the clone3 vs clone fallback logic.
 fn clone_internal(
     mut cb: CloneCb,

@@ -34,6 +34,8 @@ pub enum InitProcessError {
     Hooks(#[from] hooks::HookError),
     #[error("failed to prepare rootfs")]
     RootFS(#[source] rootfs::RootfsError),
+    #[error("failed to receive idmapped mounts")]
+    IdmappedMount(#[source] crate::process::idmapped_mount::IdmappedMountError),
     #[error("failed syscall")]
     SyscallOther(#[source] SyscallError),
     #[error("failed apparmor")]

@@ -145,7 +145,15 @@ impl Mount {
         self
     }
 
-    pub fn setup_mount(&self, mount: &SpecMount, options: &MountOptions) -> Result<()> {
+    /// Mounts `mount` into the container. `src_file` is the detached mount the
+    /// main process created for an idmapped bind mount, used in place of the
+    /// mount source, like the mount fds of crun's `process_single_mount`.
+    pub fn setup_mount(
+        &self,
+        mount: &SpecMount,
+        options: &MountOptions,
+        src_file: Option<OwnedFd>,
+    ) -> Result<()> {
         tracing::debug!("mounting {:?}", mount);
         let mut mount_option_config = parse_mount(mount)?;
 
@@ -213,11 +221,17 @@ impl Mount {
                     _ => {}
                 }
 
-                self.mount_into_container(mount, options.root, &mount_option_config, options.label)
-                    .map_err(|err| {
-                        tracing::error!("failed to mount {:?}: {}", mount, err);
-                        err
-                    })?;
+                self.mount_into_container(
+                    mount,
+                    options.root,
+                    &mount_option_config,
+                    options.label,
+                    None,
+                )
+                .map_err(|err| {
+                    tracing::error!("failed to mount {:?}: {}", mount, err);
+                    err
+                })?;
             }
             _ => {
                 if mount.destination() == Path::new("/dev") {
@@ -227,6 +241,7 @@ impl Mount {
                         options.root,
                         &mount_option_config,
                         options.label,
+                        src_file,
                     )
                     .map_err(|err| {
                         tracing::error!("failed to mount /dev: {}", err);
@@ -238,6 +253,7 @@ impl Mount {
                         options.root,
                         &mount_option_config,
                         options.label,
+                        src_file,
                     )
                     .map_err(|err| {
                         tracing::error!("failed to mount {:?}: {}", mount, err);
@@ -270,7 +286,7 @@ impl Mount {
                 err
             })?;
 
-        self.setup_mount(&tmpfs, options).map_err(|err| {
+        self.setup_mount(&tmpfs, options, None).map_err(|err| {
             tracing::error!("failed to mount tmpfs for cgroup: {}", err);
             err
         })?;
@@ -410,6 +426,7 @@ impl Mount {
             options.root,
             &mount_options_config,
             options.label,
+            None,
         )
         .map_err(|err| {
             tracing::error!("failed to mount {subsystem_mount:?}: {err}");
@@ -469,7 +486,7 @@ impl Mount {
                 .build()?;
             tracing::debug!("Mounting emulated cgroup subsystem: {:?}", emulated);
 
-            self.setup_mount(&emulated, options).map_err(|err| {
+            self.setup_mount(&emulated, options, None).map_err(|err| {
                 tracing::error!("failed to mount {subsystem_name} cgroup hierarchy: {}", err);
                 err
             })?;
@@ -503,6 +520,7 @@ impl Mount {
                 options.root,
                 mount_option_config,
                 options.label,
+                None,
             )
             .is_err()
         {
@@ -543,6 +561,7 @@ impl Mount {
                 options.root,
                 &mount_option_config,
                 options.label,
+                None,
             )
             .map_err(|err| {
                 tracing::error!("failed to bind mount cgroup hierarchy: {}", err);
@@ -582,6 +601,7 @@ impl Mount {
         rootfs: &Path,
         mount_option_config: &MountOptionConfig,
         label: Option<&str>,
+        src_file: Option<OwnedFd>,
     ) -> Result<()> {
         let typ = m.typ().as_deref();
         let mut data_options = mount_option_config.data.clone();
@@ -611,11 +631,18 @@ impl Mount {
 
         let source = m.source().as_ref().ok_or(MountError::NoSource)?;
         let dir_perm = Permissions::from_mode(0o755);
+        // A detached mount from the main process is already cloned and
+        // idmapped, so it is attached as is instead of through open_tree(2).
+        let src_is_detached_mount = src_file.is_some();
         let src_fd = if is_bind(m) {
-            let src_fd = open(source, OFlag::O_PATH | OFlag::O_CLOEXEC, Mode::empty())
-                .inspect_err(|err| {
-                    tracing::error!("failed to open bind mount source {:?}: {}", source, err);
-                })?;
+            let src_fd = match src_file {
+                Some(src_file) => src_file,
+                None => open(source, OFlag::O_PATH | OFlag::O_CLOEXEC, Mode::empty()).inspect_err(
+                    |err| {
+                        tracing::error!("failed to open bind mount source {:?}: {}", source, err);
+                    },
+                )?,
+            };
 
             let src_is_dir = fstat(&src_fd)?.st_mode & libc::S_IFMT == libc::S_IFDIR;
             if src_is_dir {
@@ -699,9 +726,12 @@ impl Mount {
                 open_tree_flags |= libc::AT_RECURSIVE as libc::c_uint;
             };
 
-            let mount_fd_owned =
+            let mount_fd_owned = if src_is_detached_mount {
+                src_fd
+            } else {
                 self.syscall
-                    .open_tree(src_fd.as_raw_fd(), None, open_tree_flags)?;
+                    .open_tree(src_fd.as_raw_fd(), None, open_tree_flags)?
+            };
             let mount_fd = mount_fd_owned.as_fd();
 
             // mount_setattr
@@ -1409,7 +1439,7 @@ mod tests {
             }
 
             assert!(
-                m.mount_into_container(mount, tmp_dir.path(), &mount_option_config, None)
+                m.mount_into_container(mount, tmp_dir.path(), &mount_option_config, None, None)
                     .is_ok()
             );
 
@@ -1477,7 +1507,8 @@ mod tests {
             });
             // Every fsconfig fails: mount_into_container retries once on EINVAL.
             syscall.set_ret_err_times(ArgName::Fsconfig, usize::MAX);
-            let result = m.mount_into_container(mount, tmp_dir.path(), &mount_option_config, label);
+            let result =
+                m.mount_into_container(mount, tmp_dir.path(), &mount_option_config, label, None);
             // The legacy mount(2) is read-only at once, so the xattr label could not be set:
             // a labelled mqueue refuses the fallback instead of starting unlabelled.
             assert_eq!(
@@ -1508,7 +1539,13 @@ mod tests {
         for selinux in [false, true] {
             let mut m = Mount::new();
             m.selinux_enabled = selinux;
-            m.mount_into_container(mount, tmp_dir.path(), &mount_option_config, Some(label))?;
+            m.mount_into_container(
+                mount,
+                tmp_dir.path(),
+                &mount_option_config,
+                Some(label),
+                None,
+            )?;
             let s = helper_syscall(&m);
             assert!(
                 !s.get_fsconfig_args()
@@ -1539,8 +1576,14 @@ mod tests {
             Err(crate::syscall::SyscallError::Nix(nix::errno::Errno::EROFS))
         });
         assert!(
-            m.mount_into_container(mount, tmp_dir.path(), &mount_option_config, Some(label))
-                .is_err()
+            m.mount_into_container(
+                mount,
+                tmp_dir.path(),
+                &mount_option_config,
+                Some(label),
+                None
+            )
+            .is_err()
         );
         assert!(s.get_mount_setattr_args().is_empty());
         assert!(s.get_move_mount_args().is_empty());
@@ -1553,10 +1596,63 @@ mod tests {
             .typ("tmpfs")
             .source(PathBuf::from("shm"))
             .build()?;
-        m.mount_into_container(tmpfs, tmp_dir.path(), &parse_mount(tmpfs)?, Some(label))?;
+        m.mount_into_container(
+            tmpfs,
+            tmp_dir.path(),
+            &parse_mount(tmpfs)?,
+            Some(label),
+            None,
+        )?;
         let s = helper_syscall(&m);
         assert!(s.get_fsconfig_args().contains(&fsc_str("context", label)));
         assert!(s.get_fsetxattr_args().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn test_mount_into_container_attaches_detached_mount() -> Result<()> {
+        let tmp_dir = tempfile::tempdir()?;
+        let source = tmp_dir.path().join("src");
+        fs::create_dir(&source)?;
+        let m = Mount::new();
+        let mount = &SpecMountBuilder::default()
+            .destination(PathBuf::from("/idmap"))
+            .typ("bind")
+            .source(&source)
+            .options(vec![
+                "bind".to_string(),
+                "ro".to_string(),
+                "idmap".to_string(),
+            ])
+            .build()?;
+        // Stands in for the detached mount the main process sends.
+        let src_file: OwnedFd = fs::File::open(&source)?.into();
+        let src_raw_fd = src_file.as_raw_fd();
+
+        m.mount_into_container(
+            mount,
+            tmp_dir.path(),
+            &parse_mount(mount)?,
+            None,
+            Some(src_file),
+        )?;
+
+        let s = helper_syscall(&m);
+        // The detached mount is already cloned, so no open_tree(2) here.
+        assert!(s.get_open_tree_args().is_empty());
+        let setattr = s.get_mount_setattr_args();
+        assert_eq!(setattr.len(), 1);
+        assert_eq!(setattr[0].dirfd, src_raw_fd);
+        assert_eq!(setattr[0].attr_set, linux::MOUNT_ATTR_RDONLY);
+        let mv = s.get_move_mount_args();
+        assert_eq!(mv.len(), 1);
+        assert_eq!(mv[0].from_dirfd, src_raw_fd);
+        assert_eq!(
+            mv[0].to_dirfd_path.as_deref(),
+            Some(tmp_dir.path().join("idmap").as_path())
+        );
+        // The destination follows the type of the detached mount.
+        assert!(tmp_dir.path().join("idmap").is_dir());
         Ok(())
     }
 
@@ -1586,7 +1682,8 @@ mod tests {
                     mount,
                     tmp_dir.path(),
                     &mount_option_config,
-                    Some("defaults")
+                    Some("defaults"),
+                    None,
                 )
                 .is_ok()
             );
@@ -1648,7 +1745,7 @@ mod tests {
                 .open(tmp_dir.path().join("null"))?;
 
             assert!(
-                m.mount_into_container(mount, tmp_dir.path(), &mount_option_config, None)
+                m.mount_into_container(mount, tmp_dir.path(), &mount_option_config, None, None)
                     .is_ok()
             );
 
@@ -1686,7 +1783,7 @@ mod tests {
             UnixListener::bind(tmp_dir.path().join("tmp.sock"))?;
 
             assert!(
-                m.mount_into_container(mount, tmp_dir.path(), &mount_option_config, None)
+                m.mount_into_container(mount, tmp_dir.path(), &mount_option_config, None, None)
                     .is_ok()
             );
 
@@ -1728,7 +1825,7 @@ mod tests {
             syscall.set_ret_err_times(ArgName::Fsopen, 1);
 
             assert!(
-                m.mount_into_container(mount, tmp_dir.path(), &mount_option_config, None)
+                m.mount_into_container(mount, tmp_dir.path(), &mount_option_config, None, None)
                     .is_ok()
             );
             // The failed first fsopen isn't recorded; only the retried one is.
@@ -1751,7 +1848,7 @@ mod tests {
             syscall.set_ret_err_times(ArgName::Fsopen, 2);
 
             assert!(
-                m.mount_into_container(mount, tmp_dir.path(), &mount_option_config, None)
+                m.mount_into_container(mount, tmp_dir.path(), &mount_option_config, None, None)
                     .is_err()
             );
             assert_eq!(syscall.get_fsopen_args().len(), 0);
@@ -1773,7 +1870,7 @@ mod tests {
             syscall.set_ret_err_times(ArgName::Fsopen, MAX_EBUSY_MOUNT_ATTEMPTS as usize - 1);
 
             assert!(
-                m.mount_into_container(mount, tmp_dir.path(), &mount_option_config, None)
+                m.mount_into_container(mount, tmp_dir.path(), &mount_option_config, None, None)
                     .is_ok()
             );
             assert_eq!(syscall.get_fsopen_args().len(), 1);
@@ -1795,7 +1892,7 @@ mod tests {
             syscall.set_ret_err_times(ArgName::Fsopen, MAX_EBUSY_MOUNT_ATTEMPTS as usize);
 
             assert!(
-                m.mount_into_container(mount, tmp_dir.path(), &mount_option_config, None)
+                m.mount_into_container(mount, tmp_dir.path(), &mount_option_config, None, None)
                     .is_err()
             );
             assert_eq!(syscall.get_fsopen_args().len(), 0);
@@ -1816,7 +1913,7 @@ mod tests {
                     .options(options.into_iter().map(String::from).collect::<Vec<_>>())
                     .build()?;
                 let mount_option_config = parse_mount(mount)?;
-                m.mount_into_container(mount, rootfs, &mount_option_config, None)?;
+                m.mount_into_container(mount, rootfs, &mount_option_config, None, None)?;
 
                 let mode = helper_syscall(&m)
                     .get_fsconfig_args()
@@ -2166,7 +2263,7 @@ mod tests {
 
         let m = Mount::new();
 
-        let res = m.setup_mount(&mount, &options);
+        let res = m.setup_mount(&mount, &options, None);
 
         // proc destination symlink should be rejected
         assert!(res.is_err());
@@ -2201,7 +2298,7 @@ mod tests {
 
         let m = Mount::new();
 
-        let res = m.setup_mount(&mount, &options);
+        let res = m.setup_mount(&mount, &options, None);
 
         // sys destination symlink should be rejected
         assert!(res.is_err());
@@ -2234,7 +2331,7 @@ mod tests {
         };
 
         let m = Mount::new();
-        let res = m.setup_mount(&mount, &options);
+        let res = m.setup_mount(&mount, &options, None);
 
         // /data resolves to /proc, so it must be checked like a mount on /proc
         assert!(res.is_err());
@@ -2268,7 +2365,7 @@ mod tests {
         };
 
         let m = Mount::new();
-        let res = m.setup_mount(&mount, &options);
+        let res = m.setup_mount(&mount, &options, None);
 
         assert!(res.is_err());
         let err = format!("{:?}", res.err().unwrap());
@@ -2301,7 +2398,7 @@ mod tests {
         };
 
         let m = Mount::new();
-        m.setup_mount(&mount, &options)?;
+        m.setup_mount(&mount, &options, None)?;
 
         let mv = helper_syscall(&m).get_move_mount_args();
         assert_eq!(mv.len(), 1);
@@ -2335,7 +2432,7 @@ mod tests {
         };
 
         let m = Mount::new();
-        let res = m.setup_mount(&mount, &options);
+        let res = m.setup_mount(&mount, &options, None);
 
         assert!(res.is_err());
         let err = format!("{:?}", res.err().unwrap());

@@ -28,6 +28,7 @@ use crate::network::link::LinkClient;
 use crate::network::network_device::{resolve_device_name, setup_addresses_in_network_namespace};
 use crate::network::wrapper::create_network_client;
 use crate::process::args::{ContainerArgs, ContainerType};
+use crate::process::idmapped_mount::{idmapped_mounts, receive_idmapped_mounts};
 use crate::process::{channel, memory_policy};
 use crate::rootfs::RootFS;
 use crate::rootfs::device::{open_device_fd, verify_dev_null};
@@ -87,6 +88,15 @@ pub fn container_init_process(
     if matches!(args.container_type, ContainerType::InitContainer) {
         let in_user_ns = utils::is_in_new_userns().map_err(InitProcessError::Io)?;
         let bind_service = ctx.ns.get(LinuxNamespaceType::User)?.is_some() || in_user_ns;
+        // Sent by the main process right after this process was created, like
+        // crun's receive_mounts.
+        let idmapped_mount_fds =
+            receive_idmapped_mounts(init_receiver, idmapped_mounts(ctx.spec, true).len()).map_err(
+                |err| {
+                    tracing::error!(?err, "failed to receive idmapped mounts");
+                    InitProcessError::IdmappedMount(err)
+                },
+            )?;
         let rootfs = RootFS::new();
         rootfs
             .prepare_rootfs(
@@ -94,6 +104,7 @@ pub fn container_init_process(
                 ctx.rootfs,
                 bind_service,
                 ctx.ns.get(LinuxNamespaceType::Cgroup)?.is_some(),
+                idmapped_mount_fds,
             )
             .map_err(|err| {
                 tracing::error!(?err, "failed to prepare rootfs");

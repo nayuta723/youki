@@ -1,14 +1,16 @@
 use std::collections::HashSet;
+use std::os::fd::OwnedFd;
 use std::path::Path;
 
 use nix::mount::MsFlags;
 use oci_spec::runtime::{Linux, Spec};
 
 use super::device::Device;
-use super::mount::{Mount, MountOptions};
+use super::mount::{Mount, MountError, MountOptions};
 use super::symlink::Symlink;
 use super::utils::default_devices;
 use super::{Result, RootfsError};
+use crate::container::mount_validation::is_idmapped_mount;
 use crate::error::MissingSpecError;
 use crate::syscall::Syscall;
 use crate::syscall::syscall::create_syscall;
@@ -42,6 +44,7 @@ impl RootFS {
         spec: &Spec,
         rootfs: &Path,
         cgroup_ns: bool,
+        idmapped_mount_fds: Vec<OwnedFd>,
     ) -> Result<()> {
         let flags = prepare_root_propagation(linux.rootfs_propagation().as_deref())?;
 
@@ -82,8 +85,21 @@ impl RootFS {
         };
 
         if let Some(mounts) = spec.mounts() {
+            // The main process created the idmapped mounts in mount order,
+            // like crun's mount fd map.
+            let mut idmapped_mount_fds = idmapped_mount_fds.into_iter();
             for mount in mounts {
-                mounter.setup_mount(mount, &global_options)?;
+                let src_file = if is_idmapped_mount(mount) {
+                    Some(idmapped_mount_fds.next().ok_or_else(|| {
+                        MountError::Custom(format!(
+                            "no idmapped mount from the main process for {:?}",
+                            mount.destination()
+                        ))
+                    })?)
+                } else {
+                    None
+                };
+                mounter.setup_mount(mount, &global_options, src_file)?;
             }
         }
         Ok(())
@@ -95,11 +111,12 @@ impl RootFS {
         rootfs: &Path,
         bind_devices: bool,
         cgroup_ns: bool,
+        idmapped_mount_fds: Vec<OwnedFd>,
     ) -> Result<()> {
         tracing::debug!(?rootfs, "prepare rootfs");
         let linux = spec.linux().as_ref().ok_or(MissingSpecError::Linux)?;
 
-        self.mount_to_rootfs(linux, spec, rootfs, cgroup_ns)?;
+        self.mount_to_rootfs(linux, spec, rootfs, cgroup_ns, idmapped_mount_fds)?;
 
         let symlinker = Symlink::new();
         symlinker.setup_kcore_symlink(rootfs)?;
