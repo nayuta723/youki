@@ -1967,3 +1967,63 @@ pub fn validate_device_cgroup(spec: &Spec) {
         }
     }
 }
+
+/// Checks the ownership seen through idmapped mounts. Every regular file under
+/// such a mount that holds `uid:gid` must be owned by that uid and gid; the
+/// test writes them with the expected ids. A `ro` mount must be read-only.
+pub fn validate_idmap(spec: &Spec) {
+    for mount in spec.mounts().as_deref().unwrap_or_default() {
+        let options = mount.options().as_deref().unwrap_or_default();
+        let idmapped = mount.uid_mappings().is_some()
+            || mount.gid_mappings().is_some()
+            || options.iter().any(|o| o == "idmap" || o == "ridmap");
+        if !idmapped {
+            continue;
+        }
+        let dest = mount.destination();
+
+        match check_idmap_owners(dest) {
+            Ok(0) => eprintln!("no ownership probe found under {dest:?}"),
+            Ok(_) => {}
+            Err(e) => eprintln!("{e}"),
+        }
+
+        let readonly = options.iter().any(|o| o == "ro");
+        match nix::sys::statvfs::statvfs(dest) {
+            Ok(st) if st.flags().contains(nix::sys::statvfs::FsFlags::ST_RDONLY) == readonly => {}
+            Ok(_) => eprintln!("{dest:?} should be read-only: {readonly}"),
+            Err(e) => eprintln!("statvfs {dest:?}: {e}"),
+        }
+    }
+}
+
+/// Returns the number of probes checked under `path`.
+fn check_idmap_owners(path: &Path) -> Result<usize> {
+    let metadata = fs::symlink_metadata(path)?;
+    if metadata.is_dir() {
+        let mut checked = 0;
+        for entry in read_dir(path)? {
+            checked += check_idmap_owners(&entry?.path())?;
+        }
+        return Ok(checked);
+    }
+    if !metadata.is_file() {
+        return Ok(0);
+    }
+    let content = fs::read_to_string(path)?;
+    let Some((uid, gid)) = content.trim().split_once(':') else {
+        return Ok(0);
+    };
+    let (Ok(uid), Ok(gid)) = (uid.parse::<u32>(), gid.parse::<u32>()) else {
+        return Ok(0);
+    };
+    let actual = (metadata.st_uid(), metadata.st_gid());
+    if actual != (uid, gid) {
+        bail!(
+            "{path:?} is owned by {}:{}, expected {uid}:{gid}",
+            actual.0,
+            actual.1
+        );
+    }
+    Ok(1)
+}

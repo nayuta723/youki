@@ -13,6 +13,7 @@ use crate::hooks;
 use crate::network::network_device::dev_change_net_namespace;
 use crate::process::args::{ContainerArgs, ContainerType};
 use crate::process::fork::{self, CloneCb};
+use crate::process::idmapped_mount::{IdmappedMountError, idmapped_mounts, send_idmapped_mounts};
 use crate::process::message::{Message, format_error_chain};
 use crate::process::{channel, container_intermediate_process};
 use crate::syscall::SyscallError;
@@ -39,6 +40,8 @@ pub enum ProcessError {
     Network(#[from] crate::network::NetworkError),
     #[error("network device setup requested but {0}")]
     NetworkDeviceSetup(&'static str),
+    #[error(transparent)]
+    IdmappedMount(#[from] IdmappedMountError),
     #[error("failed syscall")]
     SyscallOther(#[source] SyscallError),
     #[error("failed hooks {0}")]
@@ -168,6 +171,22 @@ pub fn container_main_process(container_args: &ContainerArgs) -> Result<(Pid, Op
         if let Err(err) = fs::write(pid_file, format!("{init_pid}")) {
             tracing::warn!("failed to write pid to file: {err}");
         }
+    }
+
+    // Like crun, create the idmapped mounts while init is already in its user
+    // namespace, and send them before init reaches rootfs setup.
+    let idmapped_mounts = idmapped_mounts(
+        &container_args.spec,
+        matches!(container_args.container_type, ContainerType::InitContainer),
+    );
+    if !idmapped_mounts.is_empty() {
+        send_idmapped_mounts(
+            container_args.syscall.create_syscall().as_ref(),
+            &container_args.spec,
+            &idmapped_mounts,
+            init_pid,
+            &mut init_sender,
+        )?;
     }
 
     let mut sequence =
