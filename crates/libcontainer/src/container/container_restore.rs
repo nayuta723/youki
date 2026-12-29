@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 
 use chrono::Utc;
 use libcgroups::common::{
-    AnyCgroupManager, CgroupConfig, CgroupManager, WrappedIoError, create_cgroup_manager,
+    AnyCgroupManager, CGROUP_PROCS, CgroupConfig, CgroupManager, DEFAULT_CGROUP_ROOT,
+    WrappedIoError, create_cgroup_manager, write_cgroup_file,
 };
 use nix::errno::Errno;
 use nix::mount::{MntFlags, MsFlags, mount, umount2};
@@ -13,6 +14,7 @@ use nix::sys::signal::{Signal, kill};
 use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
 use nix::unistd::Pid;
 use oci_spec::runtime::Spec;
+use procfs::process::Process;
 use rust_criu::rust_criu_protobuf::rpc::Criu_notify;
 
 use super::container_criu::{
@@ -25,6 +27,7 @@ use super::{Container, ContainerStatus};
 use crate::config::YoukiConfig;
 use crate::container::container::RestoreOptions;
 use crate::error::{LibcontainerError, RestoreContainerError};
+use crate::process::container_intermediate_process::apply_cgroups;
 use crate::rootfs::utils::is_bind;
 use crate::tty::send_pty_master_to_socket;
 
@@ -78,10 +81,6 @@ fn restore_callback(script: &str, notify: &Criu_notify, fd: Option<RawFd>) -> i3
                     return -1;
                 }
                 tracing::debug!(pid, "container state updated to Running");
-                // TODO: apply cgroups after restore (criuApplyCgroups equivalent).
-                // runc calls cgroupManager.Apply(pid) and cgroupManager.Set(resources)
-                // here to move the restored process into the correct cgroup and apply
-                // resource limits. Ref: runc criuNotifications "post-restore"
                 0
             })
         }
@@ -195,6 +194,42 @@ fn is_missing_cgroup(err: &(dyn std::error::Error + 'static)) -> bool {
         })
 }
 
+/// Return the cgroup v2 path of a process, relative to the cgroup root.
+fn unified_cgroup_path(process: &Process) -> Result<PathBuf, LibcontainerError> {
+    let cgroups = process.cgroups().map_err(|err| {
+        tracing::error!(
+            pid = process.pid(),
+            ?err,
+            "failed to read the cgroup of a process"
+        );
+        LibcontainerError::OtherCgroup(err.to_string())
+    })?;
+    // The unified hierarchy always has the ID 0. Named v1 hierarchies can exist next to it.
+    cgroups
+        .into_iter()
+        .find(|cgroup| cgroup.hierarchy == 0)
+        .map(|cgroup| PathBuf::from(cgroup.pathname))
+        .ok_or_else(|| {
+            LibcontainerError::OtherCgroup(format!("process {} has no cgroup v2", process.pid()))
+        })
+}
+
+fn own_cgroup_path() -> Result<PathBuf, LibcontainerError> {
+    let process = Process::myself().map_err(|err| {
+        tracing::error!(?err, "failed to open /proc/self");
+        LibcontainerError::OtherCgroup(err.to_string())
+    })?;
+    unified_cgroup_path(&process)
+}
+
+/// Move this process to the cgroup v2 at `path`, which is relative to the cgroup root.
+fn move_self_to_cgroup(path: &Path) -> Result<(), WrappedIoError> {
+    let procs = Path::new(DEFAULT_CGROUP_ROOT)
+        .join(path.strip_prefix("/").unwrap_or(path))
+        .join(CGROUP_PROCS);
+    write_cgroup_file(procs, Pid::this())
+}
+
 impl Container {
     /// Restore a checkpointed container using CRIU.
     /// This follows the runc pattern where:
@@ -211,7 +246,8 @@ impl Container {
             return Err(LibcontainerError::IncorrectStatus(self.status()));
         }
 
-        match self.do_restore(opts) {
+        let mut cgroup_entered = false;
+        match self.do_restore(opts, &mut cgroup_entered) {
             Ok(()) => Ok(()),
             Err(err) => {
                 // OCI spec Errors section requires that on failure the operation MUST leave
@@ -219,15 +255,16 @@ impl Container {
                 // outside do_restore() covers every early return, and guarantees
                 // do_restore()'s cleanup guard has already run so the state directory no
                 // longer holds a live bind mount.
-                let cleanup_err = self.cleanup_failed_restore().err();
+                let cleanup_err = self.cleanup_failed_restore(cgroup_entered).err();
                 Err(RestoreContainerError::new(err, cleanup_err).into())
             }
         }
     }
 
-    /// Kill the restored process and remove its cgroup, if any, and remove the container
-    /// state directory created by `build_for_restore()`.
-    fn cleanup_failed_restore(&self) -> Result<(), LibcontainerError> {
+    /// Kill the restored process, if any, and remove the container state directory created
+    /// by `build_for_restore()`. The cgroup is only removed if `cgroup_entered` is set, as it
+    /// can belong to someone else before that.
+    fn cleanup_failed_restore(&self, cgroup_entered: bool) -> Result<(), LibcontainerError> {
         // CRIU can fail after post-restore, when the restored process already exists.
         // Keep the state directory if this cannot be undone, so that the container is
         // still tracked and can be deleted.
@@ -240,6 +277,8 @@ impl Container {
                 );
                 LibcontainerError::OtherSyscall(err)
             })?;
+        }
+        if cgroup_entered {
             self.remove_restored_cgroup()?;
         }
 
@@ -312,19 +351,88 @@ impl Container {
         Ok(())
     }
 
-    /// Remove the cgroup of the restored process. check_cgroup_empty() made sure that
-    /// there were no other processes in it.
+    /// Move this process into the container's cgroup and apply the resource limits.
+    ///
+    /// The processes that CRIU restores start in the cgroup of CRIU, which starts in the
+    /// one of this process. runc moves only the CRIU process, but rust-criu starts it and
+    /// sends the request in one step, so this does the same as crun: the caller has to
+    /// move this process back once CRIU is done.
+    ///
+    /// Ref: runc criuApplyCgroups() in criu_linux.go,
+    ///      crun libcrun_container_restore_linux_criu() in criu.c
+    fn enter_cgroup(&self, spec: &Spec) -> Result<(), LibcontainerError> {
+        let resources = spec.linux().as_ref().and_then(|l| l.resources().as_ref());
+        let cmanager = self
+            .cgroup_manager()?
+            .ok_or_else(|| LibcontainerError::OtherCgroup("missing youki config".to_string()))?
+            .with_initial_resources(resources);
+        apply_cgroups(&cmanager, resources, true)
+            .map_err(|err| LibcontainerError::OtherCgroup(err.to_string()))
+    }
+
+    /// Fail if CRIU did not restore the container into its cgroup.
+    ///
+    /// Unless --manage-cgroups-mode is `ignore`, CRIU uses the cgroup from the checkpoint,
+    /// which is a different one if cgroupsPath has changed since. The container would run
+    /// without its limits, and delete would not kill it, as that looks for the processes in
+    /// the container's cgroup.
+    ///
+    /// TODO: pass the path of the container's cgroup to CRIU (`cg_root`) once rust-criu
+    /// supports it, as runc and crun do.
+    fn check_restored_cgroup(&self, container_cgroup: &Path) -> Result<(), LibcontainerError> {
+        let pid = self
+            .pid()
+            .ok_or_else(|| LibcontainerError::Other("CRIU did not report the pid".to_string()))?;
+        let process = Process::new(pid.as_raw()).map_err(|err| {
+            tracing::error!(?err, ?pid, "failed to open the restored process");
+            LibcontainerError::OtherCgroup(err.to_string())
+        })?;
+        let restored = unified_cgroup_path(&process)?;
+        if !restored.starts_with(container_cgroup) {
+            tracing::error!(?restored, ?container_cgroup, id = ?self.id(), "restored into a different cgroup");
+            return Err(LibcontainerError::OtherCgroup(format!(
+                "the container was restored into the cgroup from the checkpoint {restored:?} \
+                 instead of {container_cgroup:?}, use --manage-cgroups-mode ignore if \
+                 cgroupsPath has changed"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Remove the container's cgroup. check_cgroup_empty() made sure that there were no
+    /// other processes in it.
     fn remove_restored_cgroup(&self) -> Result<(), LibcontainerError> {
         let Some(cmanager) = self.cgroup_manager()? else {
             return Ok(());
         };
+        // Removing the cgroup kills its processes, which must not include this one. It is
+        // still there if it could not be moved back.
+        match cmanager.get_all_pids() {
+            Ok(pids) if pids.contains(&Pid::this()) => {
+                tracing::error!(id = ?self.id(), "still in the container's cgroup, not removing it");
+                return Err(LibcontainerError::OtherCgroup(
+                    "cannot remove the container's cgroup from inside of it".to_string(),
+                ));
+            }
+            Ok(_) => {}
+            Err(err) if is_missing_cgroup(&err) => {}
+            Err(err) => {
+                tracing::error!(?err, id = ?self.id(), "failed to get the processes in the cgroup");
+                return Err(err.into());
+            }
+        }
         cmanager.remove().map_err(|err| {
             tracing::error!(?err, id = ?self.id(), "failed to remove cgroup after restore failure");
             err.into()
         })
     }
 
-    fn do_restore(&mut self, opts: &RestoreOptions) -> Result<(), LibcontainerError> {
+    /// `cgroup_entered` is set as soon as the container's cgroup may have been created.
+    fn do_restore(
+        &mut self,
+        opts: &RestoreOptions,
+        cgroup_entered: &mut bool,
+    ) -> Result<(), LibcontainerError> {
         check_cgroup_v1_unsupported("restore")?;
         self.check_cgroup_empty()?;
         check_criu_version(CRIU_VERSION_MINIMUM)?;
@@ -350,21 +458,6 @@ impl Container {
             .transpose()?;
 
         let (rootfs, spec) = self.get_rootfs_and_spec()?;
-
-        // TODO: apply cgroups after restore (criuApplyCgroups equivalent).
-        // runc calls cgroupManager.Apply(pid) and cgroupManager.Set(resources) in the
-        // post-restore notification callback. Ref: runc criuNotifications "post-restore"
-        if spec
-            .linux()
-            .as_ref()
-            .and_then(|l| l.resources().as_ref())
-            .is_some()
-        {
-            tracing::warn!(
-                "cgroup resource limits are configured but will not be applied after restore \
-                 (not yet implemented). The restored container may exceed configured limits."
-            );
-        }
 
         // CRIU requires its root directory to be a mount point whose parent is not
         // overmounted, so the rootfs is bind-mounted here. Same pattern as runc.
@@ -446,6 +539,8 @@ impl Container {
         // not include the network namespace.
         // Ref: runc restoreNetwork() in criu_linux.go
 
+        let own_cgroup = own_cgroup_path()?;
+
         criu.set_notify_cb(restore_callback);
         RESTORE_CTX.with(|ctx| {
             *ctx.borrow_mut() = Some(RestoreContext {
@@ -454,15 +549,31 @@ impl Container {
             });
         });
 
-        let result = criu.restore().map_err(|err| {
-            // TODO: implement logCriuErrors equivalent: parse restore.log and extract
-            // lines containing "Error" (and surrounding context) for better diagnostics.
-            // Ref: runc logCriuErrors() in criu_linux.go
-            // CRIU writes the log to the work directory, or to the image directory without one.
-            let log_dir = opts.work_path.as_ref().unwrap_or(&opts.image_path);
-            tracing::error!(?err, id = ?self.id(), logfile = ?log_dir.join(CRIU_RESTORE_LOG_FILE), "restoring container failed");
-            LibcontainerError::Other(err.to_string())
+        // Nothing may return between entering the container's cgroup and leaving it.
+        *cgroup_entered = true;
+        let container_cgroup = self.enter_cgroup(&spec).and_then(|()| own_cgroup_path());
+        let result = container_cgroup.and_then(|container_cgroup| {
+            criu.restore().map(|()| container_cgroup).map_err(|err| {
+                // TODO: implement logCriuErrors equivalent: parse restore.log and extract
+                // lines containing "Error" (and surrounding context) for better diagnostics.
+                // Ref: runc logCriuErrors() in criu_linux.go
+                // CRIU writes the log to the work directory, or to the image directory
+                // without one.
+                let log_dir = opts.work_path.as_ref().unwrap_or(&opts.image_path);
+                let logfile = log_dir.join(CRIU_RESTORE_LOG_FILE);
+                tracing::error!(?err, id = ?self.id(), ?logfile, "restoring container failed");
+                LibcontainerError::Other(err.to_string())
+            })
         });
+        // As in crun, this does not fail the restore. It happens if the cgroup is gone
+        // because this was the only process in it.
+        if let Err(err) = move_self_to_cgroup(&own_cgroup) {
+            tracing::warn!(
+                ?err,
+                ?own_cgroup,
+                "failed to move back to the original cgroup"
+            );
+        }
 
         // The post-restore callback saved the restored state both into the
         // context's container clone and to disk. Copy it into self so callers can
@@ -473,7 +584,7 @@ impl Container {
             self.state = context.container.state;
         }
 
-        result
+        self.check_restored_cgroup(&result?)
     }
 
     /// Register stdin/stdout/stderr pipe fds from descriptors.json as CRIU InheritFd entries.
@@ -840,13 +951,22 @@ mod tests {
         let pid = Pid::from_raw(child.id() as i32);
         container.set_pid(pid.as_raw());
 
-        container.cleanup_failed_restore().unwrap();
+        container.cleanup_failed_restore(false).unwrap();
         assert!(!root.exists());
         // Reaped, so it is not a child of this process anymore.
         assert_eq!(waitpid(pid, Some(WaitPidFlag::WNOHANG)), Err(Errno::ECHILD));
 
         // A process that is not a child is left alone.
         assert_eq!(kill_and_reap_child(pid), Ok(()));
+    }
+
+    #[test]
+    fn test_own_cgroup_path() {
+        let cgroups = read_to_string("/proc/self/cgroup").unwrap();
+        match cgroups.lines().find_map(|line| line.strip_prefix("0::")) {
+            Some(path) => assert_eq!(own_cgroup_path().unwrap(), PathBuf::from(path)),
+            None => assert!(own_cgroup_path().is_err()),
+        }
     }
 
     #[test]
@@ -868,12 +988,12 @@ mod tests {
         create_dir_all(&root).unwrap();
         let container = make_container(&bundle, &root);
 
-        container.cleanup_failed_restore().unwrap();
+        container.cleanup_failed_restore(false).unwrap();
         assert!(!root.exists());
 
         // The rootfs may still be mounted at criu-root, so nothing is removed.
         create_dir_all(root.join(CRIU_ROOT_DIR)).unwrap();
-        assert!(container.cleanup_failed_restore().is_err());
+        assert!(container.cleanup_failed_restore(false).is_err());
         assert!(root.exists());
     }
 
