@@ -353,7 +353,7 @@ fn cgroup_permission_fallback(
     !libcgroups::v2::manager::Manager::needs_to_handle(&controller_opt)
 }
 
-fn apply_cgroups<
+pub(crate) fn apply_cgroups<
     C: CgroupManager<Error = E> + ?Sized,
     E: std::error::Error + Send + Sync + 'static,
 >(

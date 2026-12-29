@@ -653,6 +653,68 @@ fn restore_into_non_empty_cgroup() -> TestResult {
     }
 }
 
+// Test: a failed restore does not leave the cgroup behind
+//
+// The runtime creates the cgroup before it starts CRIU, so it also has to remove it when
+// CRIU fails before it has restored any process.
+fn failed_restore_removes_cgroup() -> TestResult {
+    if !is_cgroup_v2() {
+        return TestResult::Skipped("requires cgroup v2".to_string());
+    }
+
+    // Declared before `ctx` so the PTY master fds outlive the deletion in ctx.drop().
+    let mut pty_fds: Vec<OwnedFd> = Vec::new();
+    let cgroup = format!("contest-cr-{}", generate_uuid());
+    let ctx = match setup_cr_test(|_, spec| {
+        let mut linux = spec.linux().clone().unwrap_or_default();
+        linux.set_cgroups_path(Some(PathBuf::from(format!("/{cgroup}"))));
+        spec.set_linux(Some(linux));
+    }) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    match ctx.start() {
+        Ok(fds) => pty_fds.extend(fds),
+        Err(e) => return e,
+    }
+
+    let id = &ctx.id;
+    let bundle = &ctx.bundle;
+    let image_dir = &ctx.image_dir;
+    let work_dir = &ctx.work_dir;
+    let host_cgroup = Path::new("/sys/fs/cgroup").join(&cgroup);
+
+    let result = (|| -> Result<()> {
+        checkpoint_container(bundle.path(), id, image_dir, Some(work_dir), &[], &[])?;
+        wait_for_state(
+            id,
+            bundle,
+            WaitTarget::Deleted,
+            Duration::from_secs(5),
+            Duration::from_millis(100),
+        )
+        .map_err(|e| anyhow!("container state still accessible after checkpoint: {e}"))?;
+        pty_fds.clear();
+
+        // CRIU cannot restore anything without the process tree.
+        std::fs::remove_file(image_dir.join("pstree.img"))?;
+        let restored = restore_container(bundle.path(), id, image_dir, Some(work_dir), &[], &[]);
+        if let Ok(fds) = restored {
+            pty_fds.extend(fds);
+            bail!("restore from an incomplete checkpoint unexpectedly succeeded");
+        }
+        if host_cgroup.exists() {
+            bail!("the cgroup still exists after the failed restore: {host_cgroup:?}");
+        }
+        Ok(())
+    })();
+
+    match result {
+        Ok(()) => TestResult::Passed,
+        Err(e) => TestResult::Failed(e),
+    }
+}
+
 // Test: checkpoint and restore (with --debug)
 // (runc: @test "checkpoint and restore (with --debug)")
 fn checkpoint_and_restore_with_debug() -> TestResult {
@@ -1456,13 +1518,6 @@ fn checkpoint_and_restore_with_nested_bind_mounts() -> TestResult {
 
 // Test: checkpoint then restore into a different cgroup (via --manage-cgroups-mode ignore)
 // (runc: @test "checkpoint then restore into a different cgroup (via --manage-cgroups-mode ignore)")
-//
-// TODO(youki): Restore places the process in the session cgroup instead of the cgroup
-// specified in the OCI spec, because youki does not set up cgroups before calling CRIU.
-// runc creates and configures the target cgroup prior to restore so that CRIU can move
-// the process into it.
-// To enable: read the cgroups_path from the spec in container_restore.rs and create /
-// configure the cgroup before invoking CRIU.
 fn checkpoint_then_restore_into_a_different_cgroup() -> TestResult {
     let mut pty_fds: Vec<OwnedFd> = Vec::new();
     let ctx = match setup_cr_test(|_, spec| {
@@ -1978,6 +2033,10 @@ pub fn get_checkpoint_restore_tests() -> TestGroup {
         restore_into_non_empty_cgroup
     ))]);
     tg.add(vec![Box::new(cr_test_youki!(
+        "failed_restore_removes_cgroup",
+        failed_restore_removes_cgroup
+    ))]);
+    tg.add(vec![Box::new(cr_test_youki!(
         "checkpoint_and_restore_with_debug",
         checkpoint_and_restore_with_debug
     ))]);
@@ -2012,7 +2071,7 @@ pub fn get_checkpoint_restore_tests() -> TestGroup {
         "checkpoint_and_restore_with_nested_bind_mounts",
         checkpoint_and_restore_with_nested_bind_mounts
     ))]);
-    tg.add(vec![Box::new(cr_test!(
+    tg.add(vec![Box::new(cr_test_youki!(
         "checkpoint_then_restore_into_a_different_cgroup",
         checkpoint_then_restore_into_a_different_cgroup
     ))]);
