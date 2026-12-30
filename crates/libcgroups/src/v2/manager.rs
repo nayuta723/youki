@@ -326,6 +326,12 @@ impl CgroupManager for Manager {
     fn get_all_pids(&self) -> Result<Vec<Pid>, Self::Error> {
         Ok(common::get_all_pids(&self.full_path)?)
     }
+
+    fn freezer_path(&self) -> Option<&Path> {
+        // On cgroup v2 the freezer is the cgroup itself (cgroup.freeze under full_path),
+        // which is also where `freeze` acts.
+        Some(&self.full_path)
+    }
 }
 
 #[cfg(test)]
@@ -419,6 +425,21 @@ mod tests {
 
         assert_eq!(manager.cgroup_path, PathBuf::from("/xx/yy"));
         assert_eq!(manager.full_path, PathBuf::from("/sys/fs/cgroup/xx/yy"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_freezer_path_is_full_path() -> Result<(), V2ManagerError> {
+        let manager = Manager::new(
+            PathBuf::from("/sys/fs/cgroup"),
+            PathBuf::from("/docker/abc"),
+        )?;
+
+        // CRIU must be pointed at the cgroup `freeze` acts on, i.e. the full path.
+        assert_eq!(
+            manager.freezer_path(),
+            Some(PathBuf::from("/sys/fs/cgroup/docker/abc").as_path())
+        );
         Ok(())
     }
 

@@ -3,6 +3,7 @@ use std::io::{ErrorKind, Write};
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::io::AsRawFd;
 
+use libcgroups::common::CgroupManager;
 use oci_spec::runtime::{LinuxNamespaceType, Spec};
 
 use super::container_criu::{
@@ -178,8 +179,30 @@ impl Container {
         criu.set_pid(pid);
         criu.set_leave_running(opts.leave_running);
         criu.set_tcp_skip_in_flight(opts.tcp_skip_in_flight);
-        // TODO: set freeze cgroup path via criu.set_freeze_cgroup()
         // TODO: configure network lock method (iptables/nftables/skip) via criu.set_network_lock()
+
+        // Freeze the whole container cgroup for the dump, not just init's process tree.
+        // While CRIU dumps, it runs injected syscalls inside init with init's seccomp
+        // filter suspended; a process in the container but outside init's tree (an orphan
+        // in a joined PID namespace, or a process started by exec) would otherwise keep
+        // running and could rewrite that injected code through a shared mapping, making
+        // init issue syscalls its profile denies. runc and crun pass the freezer cgroup
+        // for the same reason. The path comes from the saved cgroup config rather than
+        // /proc/<pid>/cgroup, because init may have moved itself into a sub-cgroup.
+        let cmanager =
+            libcgroups::common::create_cgroup_manager(libcgroups::common::CgroupConfig {
+                cgroup_path: self.spec()?.cgroup_path,
+                systemd_cgroup: self.systemd(),
+                container_name: self.id().to_string(),
+            })?;
+        match cmanager.freezer_path().filter(|path| path.exists()) {
+            Some(path) => criu.set_freeze_cgroup(path.to_string_lossy().into_owned()),
+            None => tracing::warn!(
+                id = ?self.id(),
+                "container has no cgroup to freeze; checkpointing without freezing it"
+            ),
+        }
+
         criu.set_root(
             self.bundle()
                 .clone()

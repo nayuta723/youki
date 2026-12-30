@@ -55,6 +55,13 @@ pub trait CgroupManager {
 
     /// Gets the PIDs inside the cgroup
     fn get_all_pids(&self) -> Result<Vec<Pid>, Self::Error>;
+
+    /// Gets the path of the cgroup that [`CgroupManager::freeze`] acts on, so that a tool
+    /// which freezes the container on its own, such as CRIU during checkpoint, can be
+    /// pointed at it. Returns `None` when the manager has no such cgroup.
+    fn freezer_path(&self) -> Option<&Path> {
+        None
+    }
 }
 
 #[derive(thiserror::Error, Debug)]
@@ -122,6 +129,14 @@ impl CgroupManager for AnyCgroupManager {
             AnyCgroupManager::Systemd(m) => Ok(m.get_all_pids()?),
             AnyCgroupManager::V1(m) => Ok(m.get_all_pids()?),
             AnyCgroupManager::V2(m) => Ok(m.get_all_pids()?),
+        }
+    }
+
+    fn freezer_path(&self) -> Option<&Path> {
+        match self {
+            AnyCgroupManager::Systemd(m) => m.freezer_path(),
+            AnyCgroupManager::V1(m) => m.freezer_path(),
+            AnyCgroupManager::V2(m) => m.freezer_path(),
         }
     }
 }
