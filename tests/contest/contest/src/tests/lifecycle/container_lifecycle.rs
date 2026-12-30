@@ -220,6 +220,14 @@ impl ContainerLifecycle {
         checkpoint::checkpoint_page_server(self.project_path.path(), &self.container_id)
     }
 
+    pub fn checkpoint_freeze_exec_process(&self) -> TestResult {
+        if !checkpoint_restore_supported() {
+            return TestResult::Skipped(CR_UNSUPPORTED.to_string());
+        }
+
+        checkpoint::checkpoint_freeze_exec_process(self.project_path.path(), &self.container_id)
+    }
+
     // NOTE: The following two methods (`checkpoint_link_remap` and
     // `checkpoint_with_external_namespaces`) deviate from the pattern used by
     // the other checkpoint methods in this impl block. The typical pattern is:
@@ -362,6 +370,10 @@ impl TestableGroup for ContainerLifecycle {
                 self.checkpoint_empty_net_ns(),
             ),
             ("checkpoint with page-server", self.checkpoint_page_server()),
+            (
+                "checkpoint with an exec'd process",
+                self.checkpoint_freeze_exec_process(),
+            ),
             ("checkpoint with link-remap", Self::checkpoint_link_remap()),
             (
                 "checkpoint with tcp-skip-in-flight",
@@ -406,6 +418,10 @@ impl TestableGroup for ContainerLifecycle {
                 "checkpoint_page_server" => {
                     ret.push(("checkpoint with page-server", self.checkpoint_page_server()))
                 }
+                "checkpoint_freeze_exec_process" => ret.push((
+                    "checkpoint with an exec'd process",
+                    self.checkpoint_freeze_exec_process(),
+                )),
                 "checkpoint_link_remap" => {
                     ret.push(("checkpoint with link-remap", Self::checkpoint_link_remap()))
                 }

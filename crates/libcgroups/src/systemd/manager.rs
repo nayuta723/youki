@@ -577,6 +577,11 @@ impl CgroupManager for Manager {
     fn get_all_pids(&self) -> Result<Vec<Pid>, Self::Error> {
         Ok(common::get_all_pids(&self.full_path)?)
     }
+
+    fn freezer_path(&self) -> Option<&Path> {
+        // `freeze` is delegated to the fs (v2) manager, so point at the same cgroup.
+        self.fs_manager.freezer_path()
+    }
 }
 
 #[cfg(test)]

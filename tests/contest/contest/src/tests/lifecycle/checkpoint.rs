@@ -4,6 +4,8 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use anyhow::{Result, anyhow};
+use nix::sys::signal::{Signal, kill};
+use nix::unistd::Pid;
 use oci_spec::runtime::{MountBuilder, Spec};
 use procfs::process::ProcState;
 use test_framework::TestResult;
@@ -781,6 +783,79 @@ pub fn checkpoint_page_server(project_path: &Path, id: &str) -> TestResult {
     }
 
     TestResult::Passed
+}
+
+/// Checkpoint a container that has a process started by `exec`, and verify that
+/// CRIU stops that process as well. It is not a descendant of the init process, so
+/// CRIU only finds it through the cgroup of the container.
+pub fn checkpoint_freeze_exec_process(project_path: &Path, id: &str) -> TestResult {
+    let (temp_dir, image_path) = match create_checkpoint_image_dir() {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+
+    // The process keeps the stdio of the exec command, so a pipe would never be closed.
+    let pid_file = temp_dir.path().join("exec.pid");
+    let status = Command::new(get_runtime_path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .arg("--root")
+        .arg(project_path.join("runtime"))
+        .arg("exec")
+        .arg("--detach")
+        .arg("--pid-file")
+        .arg(&pid_file)
+        .arg(id)
+        .args(["sleep", "1000"])
+        .status();
+    match status {
+        Ok(status) if status.success() => {}
+        Ok(status) => return TestResult::Failed(anyhow!("exec failed: {status}")),
+        Err(e) => return TestResult::Failed(anyhow!("failed to execute exec command: {e}")),
+    }
+    let exec_pid = match std::fs::read_to_string(&pid_file)
+        .map_err(anyhow::Error::from)
+        .and_then(|pid| Ok(pid.trim().parse::<i32>()?))
+    {
+        Ok(pid) => pid,
+        Err(e) => return TestResult::Failed(anyhow!("failed to read {pid_file:?}: {e}")),
+    };
+
+    let result = checkpoint(project_path, id, &image_path, vec!["--leave-running"], None);
+    let exec_running = is_process_running(exec_pid);
+    // The other tests share this container, so do not leave the process in it.
+    let _ = kill(Pid::from_raw(exec_pid), Signal::SIGKILL);
+
+    if !matches!(result, TestResult::Passed) {
+        return result;
+    }
+
+    // CRIU logs each process that it stopped in the cgroup but that is not in the
+    // process tree of init.
+    let dump_log = image_path.join("dump.log");
+    let log = match std::fs::read(&dump_log) {
+        Ok(log) => String::from_utf8_lossy(&log).into_owned(),
+        Err(e) => return TestResult::Failed(anyhow!("failed to read {dump_log:?}: {e}")),
+    };
+    if !log.contains(&format!(
+        "Unexpected process {exec_pid} in the freezer cgroup"
+    )) {
+        return TestResult::Failed(anyhow!(
+            "the exec'd process (pid {exec_pid}) was not stopped during the checkpoint"
+        ));
+    }
+
+    match exec_running {
+        Ok(true) => TestResult::Passed,
+        Ok(false) => TestResult::Failed(anyhow!(
+            "the exec'd process (pid {exec_pid}) should still be running after checkpoint \
+             with --leave-running, but it is gone"
+        )),
+        Err(e) => TestResult::Failed(anyhow!(
+            "could not determine whether the exec'd process (pid {exec_pid}) is running: {e}"
+        )),
+    }
 }
 
 /// Check that a namespace was treated as external by CRIU.
