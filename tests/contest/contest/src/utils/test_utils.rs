@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use nix::mount::{MntFlags, umount2};
+use nix::unistd::geteuid;
 use oci_spec::runtime::{LinuxNamespaceType, Spec};
 use serde::{Deserialize, Serialize};
 use test_framework::{TestResult, test_result};
@@ -18,7 +19,7 @@ use thiserror::Error;
 
 use super::{
     checkpoint_command, generate_uuid, get_runtime_path, get_runtimetest_path, is_cgroup_v2,
-    is_runtime_youki, prepare_bundle, restore_command, set_config,
+    is_runtime_youki, missing_rootless_prerequisite, prepare_bundle, restore_command, set_config,
 };
 
 const SLEEP_TIME: Duration = Duration::from_millis(150);
@@ -377,6 +378,12 @@ pub fn test_outside_container_with_options(
     options: &CreateOptions,
     execute_test: &dyn Fn(ContainerData) -> TestResult,
 ) -> TestResult {
+    if !geteuid().is_root()
+        && let Some(reason) = missing_rootless_prerequisite()
+    {
+        return TestResult::Skipped(reason.to_string());
+    }
+
     let id = generate_uuid();
     let id_str = id.to_string();
     let bundle = prepare_bundle().unwrap();
@@ -415,6 +422,12 @@ pub fn test_inside_container(
     options: &CreateOptions,
     setup_for_test: &dyn Fn(&Path) -> Result<()>,
 ) -> TestResult {
+    if !geteuid().is_root()
+        && let Some(reason) = missing_rootless_prerequisite()
+    {
+        return TestResult::Skipped(reason.to_string());
+    }
+
     let id = generate_uuid();
     let id_str = id.to_string();
     let bundle = prepare_bundle().unwrap();
