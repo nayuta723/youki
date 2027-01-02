@@ -1,5 +1,6 @@
 pub mod cgroups;
 pub mod net;
+pub mod rootless;
 pub mod support;
 pub mod test_utils;
 
@@ -7,6 +8,7 @@ pub use cgroups::{
     block_device_numbers, block_devices, block_node, cgroup_has_file, create_spec_with_nodes,
     device_numbers, device_rule, is_cgroup_v2, is_cgroup_v2_with_controller,
 };
+pub use rootless::{base_spec, missing_rootless_prerequisite};
 pub use support::{
     checkpoint_command, generate_uuid, get_runtime_path, get_runtimetest_path, is_runtime_runc,
     is_runtime_youki, prepare_bundle, restore_command, set_config, wait_for_file_content,

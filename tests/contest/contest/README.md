@@ -41,6 +41,7 @@ This framework also has some test utils, meant to help doing common operations i
 
 - generate_uuid : generates a unique id for the container
 - prepare_bundle : creates a temp directory, and sets up the bundle and default config.json. This folder is automatically deleted when dropped.
+- base_spec : returns the spec to start from in a test that runs both as root and as a non-root user. Change only what the test needs, and mark the group with `set_rootless()`
 - set_config : takes an OCI Spec struct, and saves it as config.json in the given bundle folder
 - create_container : runs the runtime command with create argument, with given id and with given bundle directory
 - kill_container: runs the runtime command with kill argument, with given id and with given bundle directory

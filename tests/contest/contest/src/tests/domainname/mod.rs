@@ -1,13 +1,13 @@
-use oci_spec::runtime::{ProcessBuilder, Spec, SpecBuilder};
+use oci_spec::runtime::{ProcessBuilder, Spec};
 use test_framework::{Test, TestGroup, TestResult};
 
-use crate::utils::test_inside_container;
 use crate::utils::test_utils::CreateOptions;
+use crate::utils::{base_spec, test_inside_container};
 
 fn get_spec(domainname: &str) -> Spec {
-    SpecBuilder::default()
-        .domainname(domainname)
-        .process(
+    let mut spec = base_spec();
+    spec.set_domainname(Some(domainname.to_string()))
+        .set_process(Some(
             ProcessBuilder::default()
                 .args(vec![
                     "runtimetest".to_string(),
@@ -15,9 +15,8 @@ fn get_spec(domainname: &str) -> Spec {
                 ])
                 .build()
                 .expect("error in creating process config"),
-        )
-        .build()
-        .unwrap()
+        ));
+    spec
 }
 
 fn set_domainname_test() -> TestResult {
@@ -27,6 +26,7 @@ fn set_domainname_test() -> TestResult {
 
 pub fn get_domainname_tests() -> TestGroup {
     let mut tg = TestGroup::new("domainname_test");
+    tg.set_rootless();
     let set_domainname_test = Test::new("set_domainname_test", Box::new(set_domainname_test));
     tg.add(vec![Box::new(set_domainname_test)]);
 
